@@ -1,0 +1,3 @@
+operation_id,rfid,type,montant
+C001,73022979380,credit,1000
+T000001,73022979380,debit,500
