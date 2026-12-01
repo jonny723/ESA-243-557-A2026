@@ -149,3 +149,7 @@ void Imprimante_Update(CAN_HandleTypeDef *can, UART_HandleTypeDef *uart)
             imprimer(uart, i, b);
     }
 }
+uint8_t Imprimante_EstOccupee(void)
+{
+    return actif >= 0;
+}
