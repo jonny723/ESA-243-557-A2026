@@ -77,6 +77,32 @@ static void MX_USART3_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static void actualiser_heartbeat_borne(uint32_t maintenant_ms, uint8_t etat)
+{
+    static uint32_t dernier_envoi_ms = 0U;
+    static uint8_t compteur = 0U;
+    static uint8_t dernier_etat = 0xFFU;
+
+    if (etat == dernier_etat && maintenant_ms - dernier_envoi_ms < 500U)
+        return;
+
+    CAN_TxHeaderTypeDef entete = {
+        .StdId = 0x043U,
+        .IDE = CAN_ID_STD,
+        .RTR = CAN_RTR_DATA,
+        .DLC = 2U
+    };
+
+    uint8_t donnees[2] = {compteur, etat};
+    uint32_t boite;
+
+    if (HAL_CAN_AddTxMessage(&hcan1, &entete, donnees, &boite) == HAL_OK)
+    {
+        dernier_envoi_ms = maintenant_ms;
+        dernier_etat = etat;
+        compteur++;
+    }
+}
 static HAL_StatusTypeDef envoyer_luminosite_can(uint32_t adc)
 {
     CAN_TxHeaderTypeDef entete = {
@@ -244,12 +270,15 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 	  uint32_t maintenant_ms = HAL_GetTick();
+
 	  if (lire_demande_synchro())
 	  {
 	      synchro_demandee = 1U;
 	  }
 
 	  Imprimante_Update(&hcan1, &huart3);
+	  actualiser_heartbeat_borne(HAL_GetTick(),
+	                             Imprimante_EstOccupee() ? 2U : 1U);
 
 	  if (maintenant_ms - derniere_lecture_ms >= 500U)
 	  {

@@ -18,6 +18,7 @@ class RecepteurCAN(QObject):
 
     def __init__(self, interface_can, parent=None):
         super().__init__(parent)
+        self.sequence_eclairage = 0
         if not hasattr(socket, "AF_CAN"):
             raise OSError("SocketCAN est disponible sur Linux; utiliser --simuler-depot sur Windows.")
         self.bus = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
@@ -85,6 +86,28 @@ class RecepteurCAN(QObject):
             return
 
         self.luminosite_recue.emit(adc)
+
+    def envoyer_eclairage_borne(self, pourcentage: int) -> None:
+        if not 0 <= pourcentage <= 100:
+            raise ValueError(f"Consigne hors plage : {pourcentage} %")
+
+        # Même intensité sur rouge, vert et bleu pour obtenir du blanc.
+        intensite = (pourcentage * 255 + 50) // 100
+        donnees = bytes((
+            self.sequence_eclairage,
+            2,  # Niveau commandé par le STM borne
+            intensite,
+            intensite,
+            intensite,
+        ))
+
+        try:
+            self.envoyer(0x130, donnees)
+        except OSError as erreur:
+            print(f"Échec de la commande d’éclairage CAN : {erreur}")
+            return
+
+        self.sequence_eclairage = (self.sequence_eclairage + 1) % 256
 
     def fermer(self):
         self.notification.setEnabled(False)

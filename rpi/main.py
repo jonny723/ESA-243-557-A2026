@@ -44,6 +44,7 @@ def main():
         else:
             transport.luminosite_recue.connect(gestion_luminosite.traiter_luminosite)
             gestion_luminosite.consigne_calculee.connect(fenetre.afficher_luminosite)
+            gestion_luminosite.consigne_calculee.connect(transport.envoyer_eclairage_borne)
         try:
             from modules.surveillance_radar import SurveillanceRadar
         except ImportError as erreur:
