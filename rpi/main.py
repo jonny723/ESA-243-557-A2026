@@ -1,6 +1,10 @@
 
 import os
 import sys
+from pathlib import Path
+
+# Paquet commun T13, partagé avec pc_supervision.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PyQt6.QtWidgets import QApplication
 
@@ -167,6 +171,18 @@ def main():
                 else None
             )
         )
+
+        # T13 est optionnel : sans --mqtt, lancement historique inchangé.
+        if "--mqtt" in sys.argv:
+            from modules.supervision_mqtt import demarrer_supervision
+            supervision = demarrer_supervision(
+                depot, transactions, comptes, fenetre,
+                broker=os.getenv("MQTT_BROKER", "10.50.86.13"),
+                port=int(os.getenv("MQTT_PORT", "1883")),
+                equipe=int(os.getenv("MQTT_EQUIPE", "3")),
+                simulation=simulation,
+            )
+            app.aboutToQuit.connect(supervision.fermer)
 
         # ===================================
         # VUE RFID
