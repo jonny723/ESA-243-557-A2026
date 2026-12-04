@@ -22,11 +22,10 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "stepper_driver.h"
-#include "bras.h"
-#include "bras_can.h"
-#include "bras_can_hal.h"
-/* USER CODE END Includes */
+#include "ascenseur.h"
+#include "usbd_cdc_if.h"
+#include <string.h>
+  /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
@@ -56,10 +55,6 @@ TIM_HandleTypeDef htim3;
 
 /* USER CODE BEGIN PV */
 static StepperDriver moteur_hauteur;
-static bool confirmationRearmement;
-static GPIO_PinState boutonBrut, boutonStable;
-static uint32_t boutonDepuis;
-static bool brasInitialise;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -71,29 +66,24 @@ static void MX_SPI1_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_CAN1_Init(void);
 /* USER CODE BEGIN PFP */
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-bool BrasCAN_ConditionsLocales(void)
-{
-    /* Banc bras : pas de mouvement du stepper et aucune commande en attente.
-       Ajouter les alignements/references T08/T09 avant integration mecanique. */
-    return !Stepper_IsMoving(&moteur_hauteur) &&
-           moteur_hauteur.queueCount==0 && !moteur_hauteur.fault;
-}
-bool BrasCAN_RearmementAutorise(void)
-{
-    return confirmationRearmement && BrasCAN_ConditionsLocales() &&
-           BrasCAN_HAL_EstSain();
-}
-void BrasCAN_ApresRearmement(void) { confirmationRearmement=false; }
-void BrasCAN_ArreterAutresMoteurs(void)
-{
-    Stepper_Stop(&moteur_hauteur);
-    confirmationRearmement=false;
-}
 
+enum { NB_AVIS = 16 };
+static uint8_t avis[NB_AVIS][8];
+static unsigned tete, nombre_avis;
+
+static void ajouter_avis(const uint8_t *donnees)
+{
+    if (nombre_avis < NB_AVIS)
+    {
+        memcpy(avis[(tete + nombre_avis) % NB_AVIS], donnees, 5);
+        ++nombre_avis;
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -132,14 +122,43 @@ int main(void)
   MX_CAN1_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
-  Stepper_Init(&moteur_hauteur, &htim3, TIM_CHANNEL_3,
-               ELEV_DIR_GPIO_Port, ELEV_DIR_Pin);
-  if (!Stepper_SetFrequency(&moteur_hauteur, 200U)) Error_Handler();
-  BrasCAN_Init(HAL_GetTick());
-  brasInitialise=true;
-  boutonBrut=boutonStable=HAL_GPIO_ReadPin(B1_GPIO_Port,B1_Pin);
-  boutonDepuis=HAL_GetTick();
-  if (!BrasCAN_HAL_Init(&hcan1)) Error_Handler();
+  extern USBD_HandleTypeDef hUsbDeviceFS;
+  static const uint8_t destinations[] = {1, 2, 1, 2, 0, 2, 0};
+  unsigned prochain = 0;
+  uint32_t dernier_envoi = 0;
+  GPIO_PinState ancien_bouton = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
+  Stepper_Init(&moteur_hauteur, &htim3, TIM_CHANNEL_3, ELEV_DIR_GPIO_Port, ELEV_DIR_Pin);
+  Ascenseur_Init(&moteur_hauteur, &hi2c1);
+
+  CAN_FilterTypeDef filtre = {0};
+  filtre.FilterBank = 0;
+  filtre.FilterMode = CAN_FILTERMODE_IDMASK;
+  filtre.FilterScale = CAN_FILTERSCALE_32BIT;
+  filtre.FilterIdHigh = 0x100U << 5;
+  filtre.FilterMaskIdHigh = 0x7FFU << 5;
+  filtre.FilterMaskIdLow = 0x0006U;  // Trame standard de données
+  filtre.FilterFIFOAssignment = CAN_FILTER_FIFO0;
+  filtre.FilterActivation = ENABLE;
+  filtre.SlaveStartFilterBank = 14;
+
+  bool can_pret = HAL_CAN_ConfigFilter(&hcan1, &filtre) == HAL_OK;
+  if (can_pret)
+      can_pret = HAL_CAN_Start(&hcan1) == HAL_OK;
+
+  bool lecture_can_recue = false;
+
+  CAN_TxHeaderTypeDef entete_etat = {
+      .StdId = 0x200U,
+      .IDE = CAN_ID_STD,
+      .RTR = CAN_RTR_DATA,
+      .DLC = 5U
+  };
+
+  uint8_t reponse_etat[8] = {0};
+
+  bool trajet_can_actif = false;
+  uint8_t sequence_trajet = 0;
+  uint8_t cible_trajet = 0;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -148,20 +167,120 @@ int main(void)
   {
     /* USER CODE END WHILE */
 
-    /* USER CODE BEGIN 3 */
-    BrasCAN_HAL_Update();
-    Stepper_Update(&moteur_hauteur);
-    uint32_t maintenant=HAL_GetTick();
-    GPIO_PinState lecture=HAL_GPIO_ReadPin(B1_GPIO_Port,B1_Pin);
-    if (lecture!=boutonBrut) { boutonBrut=lecture; boutonDepuis=maintenant; }
-    if ((uint32_t)(maintenant-boutonDepuis)>=30U && boutonStable!=boutonBrut) {
-      boutonStable=boutonBrut;
-      if (boutonStable==GPIO_PIN_SET) {
-        if (BrasCAN_EstVerrouille()) confirmationRearmement=true;
-        else {
-          BrasCAN_ArretLocal();
+	/* USER CODE BEGIN 3 */
+    GPIO_PinState bouton = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
+    if (bouton == GPIO_PIN_SET && ancien_bouton == GPIO_PIN_RESET &&
+    	!trajet_can_actif &&
+        Ascenseur_DemanderEtage(destinations[prochain]))
+    {
+        prochain = (prochain + 1U) % (sizeof destinations / sizeof destinations[0]);
+    }
+    ancien_bouton = bouton;
+    Ascenseur_Update();
+    if (trajet_can_actif && nombre_avis < NB_AVIS &&
+        !Ascenseur_DeplacementEnCours())
+    {
+        uint8_t etage = 0xFFU;
+        bool confirme = Ascenseur_LireEtageConfirme(&etage);
+        bool arrive = confirme && etage == cible_trajet;
+
+        reponse_etat[0] = sequence_trajet;
+        reponse_etat[1] = arrive ? 2U : 4U;  // Terminé ou défaut
+        reponse_etat[2] = etage;
+        reponse_etat[3] = arrive ? 0U : 1U;  // 1 : défaut local de cet essai
+        reponse_etat[4] = arrive ? 2U : 0U;  // Référence cible détectée ou inconnue
+
+        ajouter_avis(reponse_etat);
+        trajet_can_actif = false;
+    }
+
+    if (can_pret &&
+        HAL_CAN_GetRxFifoFillLevel(&hcan1, CAN_RX_FIFO0) > 0U)
+    {
+        CAN_RxHeaderTypeDef entete;
+        uint8_t donnees[8];
+
+        if (HAL_CAN_GetRxMessage(&hcan1, CAN_RX_FIFO0, &entete, donnees) == HAL_OK &&
+            entete.IDE == CAN_ID_STD && entete.RTR == CAN_RTR_DATA &&
+            entete.StdId == 0x100U && entete.DLC == 3U &&
+            donnees[0] != 0xFFU)
+        {
+            uint8_t sequence = donnees[0];
+            uint8_t action = donnees[1];
+            uint8_t cible = donnees[2];
+            uint8_t etage = 0xFFU;
+            bool arret = action == 0U && cible == 0U;
+            bool interrompu = arret && Ascenseur_Interrompre();
+            bool confirme = Ascenseur_LireEtageConfirme(&etage);
+
+            // Par défaut : demande refusée, sans démarrer le moteur.
+            reponse_etat[0] = sequence;
+            reponse_etat[1] = 0U;
+            reponse_etat[2] = etage;
+            reponse_etat[3] = 0U;
+            reponse_etat[4] = confirme ? 2U : 0U;
+
+            if (arret)
+            {
+                lecture_can_recue = false;
+                if (interrompu && trajet_can_actif)
+                {
+                    uint8_t fin_trajet[5] = {sequence_trajet, 3U, 0xFFU, 0U, 0U};
+                    ajouter_avis(fin_trajet);
+                    trajet_can_actif = false;
+                }
+                reponse_etat[1] = 2U;
+            }
+            else if (nombre_avis >= NB_AVIS - 3U)
+            {
+                // Garde de la place pour la fin du trajet et son arret.
+                // L'emetteur pourra reessayer sa commande.
+            }
+            else if (action == 2U && cible == 0U)
+            {
+                // Conserve le comportement de lecture déjà validé.
+                lecture_can_recue = true;
+                reponse_etat[1] = confirme ? 2U : 0U;
+            }
+            else if (action == 1U && cible <= 2U && !trajet_can_actif &&
+                     Ascenseur_DemanderEtage(cible))
+            {
+                sequence_trajet = sequence;
+                cible_trajet = cible;
+                trajet_can_actif = true;
+
+                reponse_etat[1] = 1U;  // Acceptée
+                reponse_etat[4] = (confirme && etage == cible) ? 2U : 0U;
+            }
+
+            if (arret || nombre_avis < NB_AVIS - 3U)
+                ajouter_avis(reponse_etat);
         }
-      }
+    }
+
+    if (can_pret && nombre_avis > 0 &&
+        HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) > 0U)
+    {
+        uint32_t boite;
+
+        if (HAL_CAN_AddTxMessage(&hcan1, &entete_etat,
+                                 avis[tete], &boite) == HAL_OK)
+        {
+            tete = (tete + 1U) % NB_AVIS;
+            --nombre_avis;
+        }
+    }
+
+    uint32_t maintenant = HAL_GetTick();
+    if (maintenant - dernier_envoi >= 500U && hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED)
+    {
+        dernier_envoi = maintenant;
+        const char *message = Ascenseur_Message();
+        if (!can_pret)
+            message = "CAN1 | echec du demarrage\r\n";
+        else if (lecture_can_recue)
+            message = "CAN1 | demande de lecture elevation recue\r\n";
+        CDC_Transmit_FS((uint8_t *)message, (uint16_t)strlen(message));
     }
   }
   /* USER CODE END 3 */
@@ -238,7 +357,7 @@ static void MX_CAN1_Init(void)
   hcan1.Init.AutoWakeUp = DISABLE;
   hcan1.Init.AutoRetransmission = ENABLE;
   hcan1.Init.ReceiveFifoLocked = DISABLE;
-  hcan1.Init.TransmitFifoPriority = DISABLE;
+  hcan1.Init.TransmitFifoPriority = ENABLE;
   if (HAL_CAN_Init(&hcan1) != HAL_OK)
   {
     Error_Handler();
@@ -511,15 +630,6 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(MEMS_INT2_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
-  HAL_GPIO_WritePin(MOTEUR_IN1_GPIO_Port,MOTEUR_IN1_Pin,GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(MOTEUR_IN2_GPIO_Port,MOTEUR_IN2_Pin,GPIO_PIN_RESET);
-  GPIO_InitStruct.Pin=MOTEUR_IN1_Pin;
-  GPIO_InitStruct.Mode=GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull=GPIO_NOPULL;
-  GPIO_InitStruct.Speed=GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(MOTEUR_IN1_GPIO_Port,&GPIO_InitStruct);
-  GPIO_InitStruct.Pin=MOTEUR_IN2_Pin;
-  HAL_GPIO_Init(MOTEUR_IN2_GPIO_Port,&GPIO_InitStruct);
 
   /* USER CODE END MX_GPIO_Init_2 */
 }
@@ -538,10 +648,6 @@ void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  if (brasInitialise) {
-    Bras_SignalerDefaut(BC_TRANSPORT);
-    Stepper_Stop(&moteur_hauteur);
-  }
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
   while (1)

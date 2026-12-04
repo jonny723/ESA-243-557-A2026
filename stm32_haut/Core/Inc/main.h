@@ -129,12 +129,6 @@ void Error_Handler(void);
 #define MEMS_INT2_GPIO_Port GPIOE
 
 /* USER CODE BEGIN Private defines */
-#define MOTEUR_ENA_Pin GPIO_PIN_1
-#define MOTEUR_ENA_GPIO_Port GPIOB
-#define MOTEUR_IN1_Pin GPIO_PIN_5
-#define MOTEUR_IN1_GPIO_Port GPIOC
-#define MOTEUR_IN2_Pin GPIO_PIN_2
-#define MOTEUR_IN2_GPIO_Port GPIOD
 
 /* USER CODE END Private defines */
 

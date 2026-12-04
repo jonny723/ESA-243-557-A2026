@@ -5,7 +5,6 @@ from PyQt6.QtCore import QObject, QSocketNotifier, pyqtSignal
 
 from .billetterie_can import IMPRESSION_ETAT, decoder_etat
 from .luminosite_can import ID_LUMINOSITE_ETAT, decoder_luminosite
-from .bras_can import BRAS_CMD, BRAS_ETAT, encoder_commande, decoder_etat_bras
 
 
 # Format Linux d'une trame CAN classique :
@@ -14,7 +13,6 @@ TRAME_CAN = struct.Struct("=IB3x8s")
 
 
 class RecepteurCAN(QObject):
-    bras_etat_recu = pyqtSignal(int, int, int, int)
     luminosite_recue = pyqtSignal(int)
     impression_etat_recu = pyqtSignal(int, int, int)
 
@@ -70,14 +68,6 @@ class RecepteurCAN(QObject):
         if longueur > 8:
             return
         # Comparaisons exactes : les drapeaux RTR/ERR/EFF ne sont pas acceptes.
-        if identifiant == BRAS_ETAT:
-            try:
-                etat = decoder_etat_bras(donnees[:longueur])
-            except ValueError as erreur:
-                print(f"Etat bras invalide : {erreur}")
-                return
-            self.bras_etat_recu.emit(*etat)
-            return
         if identifiant == IMPRESSION_ETAT:
             try:
                 etat = decoder_etat(donnees[:longueur])
@@ -96,9 +86,6 @@ class RecepteurCAN(QObject):
             return
 
         self.luminosite_recue.emit(adc)
-
-    def envoyer_commande_bras(self, sequence, action):
-        self.envoyer(BRAS_CMD, encoder_commande(sequence, action))
 
     def envoyer_eclairage_borne(self, pourcentage: int) -> None:
         if not 0 <= pourcentage <= 100:
