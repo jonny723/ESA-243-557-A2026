@@ -26,6 +26,9 @@
 #include "bras.h"
 #include "bras_can.h"
 #include "bras_can_hal.h"
+#include "ascenseur.h"
+#include "usbd_cdc_if.h"
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -94,6 +97,18 @@ void BrasCAN_ArreterAutresMoteurs(void)
     confirmationRearmement=false;
 }
 
+enum { NB_AVIS = 16 };
+static uint8_t avis[NB_AVIS][8];
+static unsigned tete, nombre_avis;
+
+static void ajouter_avis(const uint8_t *donnees)
+{
+    if (nombre_avis < NB_AVIS)
+    {
+        memcpy(avis[(tete + nombre_avis) % NB_AVIS], donnees, 5);
+        ++nombre_avis;
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -132,13 +147,33 @@ int main(void)
   MX_CAN1_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
+  extern USBD_HandleTypeDef hUsbDeviceFS;
+  uint32_t dernier_envoi = 0;
+
+  bool lecture_can_recue = false;
+  bool trajet_can_actif = false;
+  uint8_t sequence_trajet = 0;
+  uint8_t cible_trajet = 0;
+
+  CAN_TxHeaderTypeDef entete_etat = {
+      .StdId = 0x200U,
+      .IDE = CAN_ID_STD,
+      .RTR = CAN_RTR_DATA,
+      .DLC = 5U
+  };
+  uint8_t reponse_etat[8] = {0};
+
   Stepper_Init(&moteur_hauteur, &htim3, TIM_CHANNEL_3,
                ELEV_DIR_GPIO_Port, ELEV_DIR_Pin);
   if (!Stepper_SetFrequency(&moteur_hauteur, 200U)) Error_Handler();
+
   BrasCAN_Init(HAL_GetTick());
-  brasInitialise=true;
-  boutonBrut=boutonStable=HAL_GPIO_ReadPin(B1_GPIO_Port,B1_Pin);
-  boutonDepuis=HAL_GetTick();
+  brasInitialise = true;
+
+  boutonBrut = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
+  boutonStable = boutonBrut;
+  boutonDepuis = HAL_GetTick();
+
   if (!BrasCAN_HAL_Init(&hcan1)) Error_Handler();
   /* USER CODE END 2 */
 
@@ -238,7 +273,7 @@ static void MX_CAN1_Init(void)
   hcan1.Init.AutoWakeUp = DISABLE;
   hcan1.Init.AutoRetransmission = ENABLE;
   hcan1.Init.ReceiveFifoLocked = DISABLE;
-  hcan1.Init.TransmitFifoPriority = DISABLE;
+  hcan1.Init.TransmitFifoPriority = ENABLE;
   if (HAL_CAN_Init(&hcan1) != HAL_OK)
   {
     Error_Handler();
