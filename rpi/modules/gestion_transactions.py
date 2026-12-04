@@ -79,6 +79,10 @@ class GestionTransactions:
                 finally:
                     temporaire.unlink(missing_ok=True)
 
+    def lister_transactions(self):
+        """Instantané en lecture seule pour T13; aucun changement de transaction."""
+        return [dict(ligne) for _, ligne in sorted(self._charger().items())]
+
     def places_actives(self):
         return {ligne["place"]: ("reserve" if ligne["etat"] == "CREEE" else "occupe")
                 for ligne in self._charger().values() if ligne["etat"] != "TERMINEE"}
