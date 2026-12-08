@@ -1,11 +1,10 @@
 #include "ascenseur.h"
 #include "hauteur.h"
-#include "bras.h"
 #include "bras_can.h"
 
 static StepperDriver *axe;
 static TCA6416A_HandleTypeDef io;
-typedef enum { ORIGINE, ATTENTE, DEPLACEMENT, TERMINE } Phase;
+typedef enum { ORIGINE, ATTENTE, DEPLACEMENT, AJUSTEMENT, TERMINE } Phase;
 static Phase phase = TERMINE;
 static const char *message = "Initialisation\r\n";
 static uint32_t delai_max_ms, debut_origine, delai_origine_ms;
@@ -15,18 +14,48 @@ static const float limite_origine_mm = 350.0f;
 static const float vitesse_mm_s      = 1.0f;
 static const float hauteurs_mm[3] = {0.0f, 150.0f, 300.0f};
 static const uint8_t lecture_etage[3] = {0x06U, 0x05U, 0x03U};
+// Colonnes : arrivee en descente, arrivee en montee. Valeurs signees.
+// INT32_MIN = non calibre. Zero doit etre choisi explicitement.
+static const int32_t correction_pas[3][2] = {
+    {+300, INT32_MIN}, {+390, +540}, {INT32_MIN, +540}
+};
+// Amplitudes positives, zero = non calibre.
+static const int32_t pas_soulever = 900;
+static const int32_t pas_abaisser = 900;
+static bool position_estimee;
+static int32_t ecart_depuis_niveau;
+static bool arrivee_en_montee;
 static uint8_t etage_actuel;
 static uint8_t etage_demande;
 static uint32_t debut_trajet;
 
-
+bool Ascenseur_OrigineRequise(void)
+{
+    return phase == TERMINE;
+}
 
 static bool bras_autorise_changement_etage(void)
 {
-	return Bras_ObtenirPosition() == BRAS_RETRACTE_ESTIME &&
-	           Bras_ObtenirDefaut() == BRAS_DEFAUT_AUCUN &&
-	           !BrasCAN_EstVerrouille();
+    return !BrasCAN_EstVerrouille() && Bras_ObtenirDefaut() == 0 &&
+           Bras_ObtenirPosition() == BRAS_RETRACTE_ESTIME;
 }
+static void ajuster_apres_capteur(uint8_t etage, bool montee)
+{
+    int32_t delta = correction_pas[etage][montee ? 1 : 0];
+    etage_actuel = etage;
+    phase = TERMINE;
+    if (delta == INT32_MIN || !Hauteur_Referencer(hauteurs_mm[etage]) ||
+        !Hauteur_DeplacerPas(delta, vitesse_mm_s)) {
+        message = "Correction refusee | verifier calibration et course\r\n";
+        return;
+    }
+    ecart_depuis_niveau = 0;
+    position_estimee = delta != 0;
+    phase = delta ? AJUSTEMENT : ATTENTE;
+    debut_trajet = HAL_GetTick();
+    message = delta ? "Correction en cours\r\n" : "Etage atteint\r\n";
+}
+
 void Ascenseur_Init(StepperDriver *moteur, I2C_HandleTypeDef *bus)
 {
     axe = moteur;
@@ -63,15 +92,11 @@ void Ascenseur_Init(StepperDriver *moteur, I2C_HandleTypeDef *bus)
 
         if (capteurs == 0x06U)  // 110 : deja a l'etage 0
         {
-            if (Hauteur_Referencer(0.0f))
-            {
-                phase = ATTENTE;
-                message = "Etage 0 | pret, appuyer sur B1\r\n";
-            }
+            // Au demarrage, le capteur actif seul ne localise pas son front.
+            if (correction_pas[0][0] == 0)
+                ajuster_apres_capteur(0, false);
             else
-            {
-                message = "Test bloque | reference zero refusee\r\n";
-            }
+                message = "Origine | depart hors du capteur 0 requis pour trouver le front\r\n";
         }
         else if (capteurs == 0x05U || capteurs == 0x03U || capteurs == 0x07U)
         {
@@ -80,6 +105,10 @@ void Ascenseur_Init(StepperDriver *moteur, I2C_HandleTypeDef *bus)
         	    message = "Origine refusee | bras non retracte ou etat inconnu\r\n";
         	    return;
         	}
+            if (correction_pas[0][0] == INT32_MIN) {
+                message = "Origine | correction descente 0 non calibree\r\n";
+                return;
+            }
             // Position absolue encore inconnue : descente relative en impulsions.
             int32_t pas_max = (int32_t)(limite_origine_mm * impulsions_par_mm + 0.5f);
             uint32_t frequence = (uint32_t)(vitesse_mm_s * impulsions_par_mm + 0.5f);
@@ -106,18 +135,28 @@ void Ascenseur_Init(StepperDriver *moteur, I2C_HandleTypeDef *bus)
 }
 bool Ascenseur_DemanderEtage(uint8_t cible)
 {
-    if (phase != ATTENTE || cible > 2U)
+    if (!bras_autorise_changement_etage() || phase != ATTENTE || cible > 2U)
         return false;
 
     uint8_t port;
     if (TCA6416A_ReadPort(&io, 0, &port) != HAL_OK ||
-        (port & 0x07U) != lecture_etage[etage_actuel])
+        ((port & 0x07U) != lecture_etage[etage_actuel] &&
+         !(position_estimee && (port & 0x07U) == 0x07U)))
     {
         message = "Depart refuse | verifier capteur de depart\r\n";
         return false;
     }
-    if (cible == etage_actuel)
+    if (cible == etage_actuel) {
+        if (ecart_depuis_niveau == 0)
+            return true;
+        if (!bras_autorise_changement_etage() ||
+            !Hauteur_DeplacerPas(-ecart_depuis_niveau, vitesse_mm_s))
+            return false;
+        ecart_depuis_niveau = 0;
+        phase = AJUSTEMENT;
+        debut_trajet = HAL_GetTick();
         return true;
+    }
 
     if (!bras_autorise_changement_etage())
     {
@@ -127,8 +166,10 @@ bool Ascenseur_DemanderEtage(uint8_t cible)
 
     bool monte = cible > etage_actuel;
     float borne = monte ? limite_trajet_mm : 0.0f;
-    if (!Hauteur_Referencer(hauteurs_mm[etage_actuel]) ||
-        !Hauteur_AllerA(borne, vitesse_mm_s))
+    if (correction_pas[cible][monte ? 1 : 0] == INT32_MIN)
+        return false;
+    arrivee_en_montee = monte;
+    if (!Hauteur_AllerA(borne, vitesse_mm_s))
     {
         Hauteur_Arreter();
         phase = TERMINE;
@@ -149,6 +190,23 @@ const char *Ascenseur_Message(void)
 
 void Ascenseur_Update(void)
 {
+    if (phase == AJUSTEMENT) {
+        uint8_t port;
+        bool lecture_ok = TCA6416A_ReadPort(&io, 0, &port) == HAL_OK;
+        if (!lecture_ok || axe->fault || HAL_GetTick() - debut_trajet >= delai_max_ms ||
+            ((port & 7U) != 7U && (port & 7U) != lecture_etage[etage_actuel])) {
+            Hauteur_Arreter();
+            phase = TERMINE;
+            message = "Ajustement interrompu | reference perdue\r\n";
+            return;
+        }
+        Hauteur_Update();
+        if (!Hauteur_EnMouvement()) {
+            phase = axe->fault ? TERMINE : ATTENTE;
+            message = axe->fault ? "Defaut axe\r\n" : "Position estimee atteinte\r\n";
+        }
+        return;
+    }
     if (phase == ORIGINE)
     {
         uint8_t port = 0;
@@ -170,15 +228,7 @@ void Ascenseur_Update(void)
             {
                 Stepper_Stop(axe);
 
-                if (Hauteur_Referencer(0.0f))
-                {
-                    phase = ATTENTE;
-                    message = "Etage 0 atteint | appuyer sur B1 pour monter\r\n";
-                }
-                else
-                {
-                    erreur = "Arret origine | reference zero refusee\r\n";
-                }
+                ajuster_apres_capteur(0, false);
             }
             else if (capteurs != 0x07U && capteurs != 0x05U && capteurs != 0x03U)
             {
@@ -244,10 +294,7 @@ void Ascenseur_Update(void)
 
             if (arrive)
             {
-                etage_actuel = etage_demande;
-                phase = ATTENTE;
-                static const char *const arrivees[] = {"Etage 0 atteint\r\n", "Etage 1 atteint\r\n", "Etage 2 atteint\r\n"};
-                message = arrivees[etage_actuel];
+                ajuster_apres_capteur(etage_demande, arrivee_en_montee);
             }
             else
             {
@@ -258,7 +305,7 @@ void Ascenseur_Update(void)
     }
 }
 
-bool Ascenseur_LireEtageConfirme(uint8_t *etage)
+uint8_t Ascenseur_LirePosition(uint8_t *etage)
 {
     uint8_t port;
 
@@ -268,21 +315,42 @@ bool Ascenseur_LireEtageConfirme(uint8_t *etage)
     if (TCA6416A_ReadPort(&io, 0, &port) != HAL_OK)
         return false;
 
-    if ((port & 0x07U) != lecture_etage[etage_actuel])
-        return false;
-
+    if ((port & 7U) != lecture_etage[etage_actuel] &&
+        !(position_estimee && (port & 7U) == 7U))
+        return 0;
     *etage = etage_actuel;
+    return position_estimee ? 1U : 2U;
+}
+
+bool Ascenseur_LireEtageConfirme(uint8_t *etage)
+{
+    return Ascenseur_LirePosition(etage) == 2U;
+}
+
+bool Ascenseur_MouvementCourt(bool monter)
+{
+    uint8_t etage;
+    int32_t amplitude = monter ? pas_soulever : pas_abaisser;
+    // Sur le montage final, remplacer cette autorisation de banc par T09/T10.
+    if (Bras_ObtenirPosition() != BRAS_DEPLOYE_ESTIME || BrasCAN_EstVerrouille() || amplitude <= 0 || !Ascenseur_LirePosition(&etage))
+        return false;
+    if (!Hauteur_DeplacerPas(monter ? amplitude : -amplitude, vitesse_mm_s))
+        return false;
+    ecart_depuis_niveau += monter ? amplitude : -amplitude;
+    position_estimee = true;
+    phase = AJUSTEMENT;
+    debut_trajet = HAL_GetTick();
     return true;
 }
 
 bool Ascenseur_DeplacementEnCours(void)
 {
-    return phase == DEPLACEMENT;
+    return phase == ORIGINE || phase == DEPLACEMENT || phase == AJUSTEMENT;
 }
 
 bool Ascenseur_Interrompre(void)
 {
-    if (phase != ORIGINE && phase != DEPLACEMENT)
+    if (phase != ORIGINE && !Ascenseur_DeplacementEnCours())
         return false;
 
     if (phase == ORIGINE)

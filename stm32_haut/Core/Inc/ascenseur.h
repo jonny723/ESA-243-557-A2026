@@ -11,6 +11,9 @@ void Ascenseur_Update(void);
 bool Ascenseur_DemanderEtage(uint8_t etage);
 const char *Ascenseur_Message(void);
 bool Ascenseur_LireEtageConfirme(uint8_t *etage);
-bool Ascenseur_Interrompre(void);
 bool Ascenseur_DeplacementEnCours(void);
+bool Ascenseur_OrigineRequise(void);
+uint8_t Ascenseur_LirePosition(uint8_t *etage);
+bool Ascenseur_Interrompre(void);
+bool Ascenseur_MouvementCourt(bool monter);
 #endif

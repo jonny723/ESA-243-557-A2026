@@ -58,8 +58,17 @@ bool Hauteur_AllerA(float cible_mm, float vitesse_mm_s)
         !isfinite(vitesse_mm_s) || vitesse_mm_s <= 0 || vitesse_mm_s > vitesse_max)
         return false;
 
-    int32_t destination = convertir_en_pas(cible_mm);
-    int32_t delta = destination - position_pas;
+    return Hauteur_DeplacerPas(convertir_en_pas(cible_mm) - position_pas, vitesse_mm_s);
+}
+
+bool Hauteur_DeplacerPas(int32_t delta, float vitesse_mm_s)
+{
+    if (!axe || !reference_valide || en_cours || axe->fault ||
+        !isfinite(vitesse_mm_s) || vitesse_mm_s <= 0 || vitesse_mm_s > vitesse_max)
+        return false;
+    int64_t destination = (int64_t)position_pas + delta;
+    if (destination < 0 || destination > convertir_en_pas(limite_mm))
+        return false;
     if (delta == 0)
         return true;
 
