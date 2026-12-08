@@ -1,4 +1,5 @@
 """Suivi d'une demande d'étage sur le transport CAN de la borne."""
+from .arbitrage_elevation import liberer, reserver, sequence_suivante
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 
@@ -11,7 +12,6 @@ class GestionElevation(QObject):
         self.transport = transport
         self._sequence = None
         self._cible = None
-        self._prochaine_sequence = 0
         self._minuterie = QTimer(self)
         self._minuterie.setSingleShot(True)
         self._minuterie.setInterval(delai_ms)
@@ -24,8 +24,8 @@ class GestionElevation(QObject):
             raise ValueError("Étage attendu : 0, 1 ou 2.")
         if self._sequence is not None:
             raise RuntimeError("Un trajet est déjà en attente.")
-        self._sequence = self._prochaine_sequence
-        self._prochaine_sequence = (self._sequence + 1) % 255
+        reserver(self.transport, self)
+        self._sequence = sequence_suivante(self.transport)
         self._cible = etage
         self._minuterie.start()
         try:
@@ -38,7 +38,7 @@ class GestionElevation(QObject):
             return
         if etat == 1 and erreur == 0:
             return
-        if etat == 2 and etage == self._cible and erreur == 0 and fiabilite == 2:
+        if etat == 2 and etage == self._cible and erreur == 0 and fiabilite in (1, 2):
             self._terminer()
             self.etage_atteint.emit(etage)
             return
@@ -54,6 +54,7 @@ class GestionElevation(QObject):
         self.trajet_echoue.emit(message)
 
     def _terminer(self):
+        liberer(self.transport, self)
         self._minuterie.stop()
         self._sequence = None
         self._cible = None
