@@ -144,6 +144,10 @@ void BrasCAN_Recevoir(const BrasCANTrame *t, uint32_t now)
     }
     BrasCAN_Update(now); /* Capture la fin AVANT une nouvelle commande. */
     if (nombre>=FILE_TX-8U) return; /* Transport sature : arret deja verrouille. */
+    if (t->id==0x110 || t->id==0x210) {
+        ElevationCAN_Orientation(t, now);
+        return;
+    }
     if (t->id==0x100) {
         ElevationCAN_Recevoir(t, !verrouille && RPiDisponible(now));
         return;

@@ -331,7 +331,9 @@ bool Ascenseur_MouvementCourt(bool monter)
 {
     uint8_t etage;
     int32_t amplitude = monter ? pas_soulever : pas_abaisser;
-    // Sur le montage final, remplacer cette autorisation de banc par T09/T10.
+    // Une seule course relative par alignement dans le cycle de dépôt.
+    if (ecart_depuis_niveau != 0 || Bras_ObtenirDefaut() != 0)
+        return false;
     if (Bras_ObtenirPosition() != BRAS_DEPLOYE_ESTIME || BrasCAN_EstVerrouille() || amplitude <= 0 || !Ascenseur_LirePosition(&etage))
         return false;
     if (!Hauteur_DeplacerPas(monter ? amplitude : -amplitude, vitesse_mm_s))
